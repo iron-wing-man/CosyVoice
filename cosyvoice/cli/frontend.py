@@ -51,8 +51,6 @@ class CosyVoiceFrontEnd:
         self._onnx_lock = threading.Lock()
         self.campplus_session = None
         self.speech_tokenizer_session = None
-        self._get_campplus_session()
-        self._get_speech_tokenizer_session()
         if os.path.exists(spk2info):
             self.spk2info = torch.load(spk2info, map_location=self.device, weights_only=True)
         else:
