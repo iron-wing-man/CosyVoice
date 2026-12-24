@@ -12,6 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import os
 import torch
 import torch.nn.functional as F
 from matcha.models.components.flow_matching import BASECFM
@@ -123,6 +124,44 @@ class ConditionalCFM(BASECFM):
 
         return sol[-1].float()
 
+    def solve_heun(self, x, t_span, mu, mask, spks, cond, streaming=False):
+        """Second-order Heun (RK2) ODE solver with FP32 state accumulation."""
+        x_in = torch.zeros([2, 80, x.size(2)], device=x.device, dtype=spks.dtype)
+        mask_in = torch.zeros([2, 1, x.size(2)], device=x.device, dtype=spks.dtype)
+        mu_in = torch.zeros([2, 80, x.size(2)], device=x.device, dtype=spks.dtype)
+        t_in = torch.zeros([2], device=x.device, dtype=spks.dtype)
+        spks_in = torch.zeros([2, 80], device=x.device, dtype=spks.dtype)
+        cond_in = torch.zeros([2, 80, x.size(2)], device=x.device, dtype=spks.dtype)
+
+        def _cfg_velocity(x_cur, t_scalar):
+            x_in[:] = x_cur
+            mask_in[:] = mask
+            mu_in[0] = mu
+            t_in[:] = t_scalar
+            spks_in[0] = spks
+            cond_in[0] = cond
+            dphi_dt = self.forward_estimator(
+                x_in, mask_in,
+                mu_in, t_in,
+                spks_in,
+                cond_in,
+                streaming,
+            )
+            dphi_dt, cfg_dphi_dt = torch.split(dphi_dt, [x.size(0), x.size(0)], dim=0)
+            return ((1.0 + self.inference_cfg_rate) * dphi_dt - self.inference_cfg_rate * cfg_dphi_dt)
+
+        x_fp32 = x.float()
+        t_span_fp32 = t_span.float()
+        for step in range(len(t_span_fp32) - 1):
+            t0 = t_span_fp32[step]
+            t1 = t_span_fp32[step + 1]
+            dt = t1 - t0
+            v1 = _cfg_velocity(x_fp32.to(spks.dtype), t0.to(spks.dtype)).float()
+            x_pred = x_fp32 + dt * v1
+            v2 = _cfg_velocity(x_pred.to(spks.dtype), t1.to(spks.dtype)).float()
+            x_fp32 = x_fp32 + 0.5 * dt * (v1 + v2)
+        return x_fp32
+
     def forward_estimator(self, x, mask, mu, t, spks, cond, streaming=False):
         if isinstance(self.estimator, torch.nn.Module):
             return self.estimator(x, mask, mu, t, spks, cond, streaming=streaming)
@@ -220,8 +259,18 @@ class CausalConditionalCFM(ConditionalCFM):
         """
 
         z = self.rand_noise[:, :, :mu.size(2)].to(mu.device).to(mu.dtype) * temperature
-        # fix prompt and overlap part mu and z
-        t_span = torch.linspace(0, 1, n_timesteps + 1, device=mu.device, dtype=mu.dtype)
+        solver = os.getenv("COSYVOICE_FLOW_SOLVER", "heun").strip().lower()
+        steps_env = os.getenv("COSYVOICE_FLOW_STEPS", "").strip()
+        if steps_env:
+            eff_steps = max(1, int(steps_env))
+        elif solver == "heun":
+            eff_steps = 6
+        else:
+            eff_steps = n_timesteps
+        t_dtype = torch.float32 if solver == "heun" else mu.dtype
+        t_span = torch.linspace(0, 1, eff_steps + 1, device=mu.device, dtype=t_dtype)
         if self.t_scheduler == 'cosine':
             t_span = 1 - torch.cos(t_span * 0.5 * torch.pi)
+        if solver == "heun":
+            return self.solve_heun(z, t_span=t_span, mu=mu, mask=mask, spks=spks, cond=cond, streaming=streaming), None
         return self.solve_euler(z, t_span=t_span, mu=mu, mask=mask, spks=spks, cond=cond, streaming=streaming), None
