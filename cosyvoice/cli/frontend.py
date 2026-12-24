@@ -20,8 +20,11 @@ import numpy as np
 import whisper
 from typing import Callable
 import torchaudio.compliance.kaldi as kaldi
+import ctypes
+import gc
 import os
 import re
+import threading
 import inflect
 from cosyvoice.utils.file_utils import logging, load_wav
 from cosyvoice.utils.frontend_utils import contains_chinese, replace_blank, replace_corner_mark, remove_bracket, spell_out_number, split_paragraph, is_only_punctuation
@@ -42,10 +45,14 @@ class CosyVoiceFrontEnd:
         option = onnxruntime.SessionOptions()
         option.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_ENABLE_ALL
         option.intra_op_num_threads = 1
-        self.campplus_session = onnxruntime.InferenceSession(campplus_model, sess_options=option, providers=["CPUExecutionProvider"])
-        self.speech_tokenizer_session = onnxruntime.InferenceSession(speech_tokenizer_model, sess_options=option,
-                                                                     providers=["CUDAExecutionProvider" if torch.cuda.is_available() else
-                                                                                "CPUExecutionProvider"])
+        self._onnx_option = option
+        self._campplus_model = campplus_model
+        self._speech_tokenizer_model = speech_tokenizer_model
+        self._onnx_lock = threading.Lock()
+        self.campplus_session = None
+        self.speech_tokenizer_session = None
+        self._get_campplus_session()
+        self._get_speech_tokenizer_session()
         if os.path.exists(spk2info):
             self.spk2info = torch.load(spk2info, map_location=self.device, weights_only=True)
         else:
@@ -75,6 +82,37 @@ class CosyVoiceFrontEnd:
                 logging.info('no frontend is avaliable')
 
 
+    def _get_campplus_session(self):
+        with self._onnx_lock:
+            if self.campplus_session is None:
+                self.campplus_session = onnxruntime.InferenceSession(
+                    self._campplus_model,
+                    sess_options=self._onnx_option,
+                    providers=["CPUExecutionProvider"],
+                )
+            return self.campplus_session
+
+    def _get_speech_tokenizer_session(self):
+        with self._onnx_lock:
+            if self.speech_tokenizer_session is None:
+                providers = ["CUDAExecutionProvider" if torch.cuda.is_available() else "CPUExecutionProvider"]
+                self.speech_tokenizer_session = onnxruntime.InferenceSession(
+                    self._speech_tokenizer_model,
+                    sess_options=self._onnx_option,
+                    providers=providers,
+                )
+            return self.speech_tokenizer_session
+
+    def release_onnx_sessions(self) -> None:
+        with self._onnx_lock:
+            self.campplus_session = None
+            self.speech_tokenizer_session = None
+        gc.collect()
+        try:
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except (OSError, AttributeError):
+            pass
+
     def _extract_text_token(self, text):
         if isinstance(text, Generator):
             logging.info('get tts_text generator, will return _extract_text_token_generator!')
@@ -96,11 +134,12 @@ class CosyVoiceFrontEnd:
         speech = load_wav(prompt_wav, 16000)
         assert speech.shape[1] / 16000 <= 30, 'do not support extract speech token for audio longer than 30s'
         feat = whisper.log_mel_spectrogram(speech, n_mels=128)
-        speech_token = self.speech_tokenizer_session.run(None,
-                                                         {self.speech_tokenizer_session.get_inputs()[0].name:
-                                                          feat.detach().cpu().numpy(),
-                                                          self.speech_tokenizer_session.get_inputs()[1].name:
-                                                          np.array([feat.shape[2]], dtype=np.int32)})[0].flatten().tolist()
+        speech_tokenizer_session = self._get_speech_tokenizer_session()
+        speech_token = speech_tokenizer_session.run(None,
+                                                    {speech_tokenizer_session.get_inputs()[0].name:
+                                                     feat.detach().cpu().numpy(),
+                                                     speech_tokenizer_session.get_inputs()[1].name:
+                                                     np.array([feat.shape[2]], dtype=np.int32)})[0].flatten().tolist()
         speech_token = torch.tensor([speech_token], dtype=torch.int32).to(self.device)
         speech_token_len = torch.tensor([speech_token.shape[1]], dtype=torch.int32).to(self.device)
         return speech_token, speech_token_len
@@ -112,8 +151,9 @@ class CosyVoiceFrontEnd:
                            dither=0,
                            sample_frequency=16000)
         feat = feat - feat.mean(dim=0, keepdim=True)
-        embedding = self.campplus_session.run(None,
-                                              {self.campplus_session.get_inputs()[0].name: feat.unsqueeze(dim=0).cpu().numpy()})[0].flatten().tolist()
+        campplus_session = self._get_campplus_session()
+        embedding = campplus_session.run(None,
+                                         {campplus_session.get_inputs()[0].name: feat.unsqueeze(dim=0).cpu().numpy()})[0].flatten().tolist()
         embedding = torch.tensor([embedding]).to(self.device)
         return embedding
 
